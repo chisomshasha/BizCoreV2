@@ -55,6 +55,8 @@ interface ButtonProps {
   disabled?: boolean;
   loading?: boolean;
   style?: ViewStyle;
+  /** Lets a test address this button without depending on its title. */
+  testID?: string;
 }
 
 export const Button: React.FC<ButtonProps> = ({
@@ -66,6 +68,7 @@ export const Button: React.FC<ButtonProps> = ({
   disabled = false,
   loading = false,
   style,
+  testID,
 }) => {
   const getVariantStyle = () => {
     switch (variant) {
@@ -103,6 +106,7 @@ export const Button: React.FC<ButtonProps> = ({
       onPress={onPress}
       disabled={disabled || loading}
       activeOpacity={0.8}
+      testID={testID}
     >
       {loading ? (
         <ActivityIndicator color={Colors.text} size="small" />
@@ -122,11 +126,13 @@ interface InputProps {
   onChangeText: (text: string) => void;
   placeholder?: string;
   secureTextEntry?: boolean;
-  keyboardType?: 'default' | 'email-address' | 'numeric' | 'phone-pad';
+  keyboardType?: 'default' | 'email-address' | 'numeric' | 'number-pad' | 'decimal-pad' | 'phone-pad';
   multiline?: boolean;
   numberOfLines?: number;
   error?: string;
   style?: TextStyle;
+  /** Lets a test address this field without depending on its label. */
+  testID?: string;
 }
 
 export const Input: React.FC<InputProps> = ({
@@ -140,6 +146,7 @@ export const Input: React.FC<InputProps> = ({
   numberOfLines,
   error,
   style,
+  testID,
 }) => {
   return (
     <View style={[styles.inputContainer, style]}>
@@ -158,6 +165,7 @@ export const Input: React.FC<InputProps> = ({
         keyboardType={keyboardType}
         multiline={multiline}
         numberOfLines={numberOfLines}
+        testID={testID}
       />
       {error && <Text style={styles.errorText}>{error}</Text>}
     </View>
