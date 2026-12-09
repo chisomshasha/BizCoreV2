@@ -16,6 +16,7 @@ import hmac
 from pathlib import Path
 from pydantic import BaseModel, Field, EmailStr
 from typing import List, Optional, Dict, Any
+import math
 import uuid
 from datetime import datetime, timezone, timedelta
 from enum import Enum
@@ -146,6 +147,34 @@ def _sanitise_order_items(items: Any) -> List[Dict[str, Any]]:
     return clean
 
 
+def _coerce_quantity(value: Any) -> Optional[float]:
+    """Return `value` as a clean, finite float — or None if it is not a number.
+
+    Quantities reach the server from three directions: the mobile client
+    (JSON), the offline sync queue (JSON) and the database (legacy rows that
+    may hold *text*). `float()` alone is too forgiving — `float("0.159")`
+    happily turns a mangled value into a plausible-looking stock level, which
+    is exactly how a typo became a silent decimal stock level. This helper is
+    strict on purpose: it only accepts unambiguous numbers and rejects
+    NaN/Infinity.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif isinstance(value, str):
+        cleaned = value.strip().replace(",", "").replace(" ", "").replace("\u00a0", "")
+        if not cleaned:
+            return None
+        try:
+            number = float(cleaned)
+        except (TypeError, ValueError):
+            return None
+    else:
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _num(value: Any, default: float = 0.0) -> float:
     """Coerce a stored value to a float.
 
@@ -155,12 +184,85 @@ def _num(value: Any, default: float = 0.0) -> float:
     of a quantity now goes through this helper, so a legacy string heals
     itself instead of corrupting the value further.
     """
-    if value is None:
-        return default
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
+    number = _coerce_quantity(value)
+    return default if number is None else number
+
+
+# Units that are counted rather than measured. A stock level of 0.159 tins is
+# not a number the business can act on, and a fractional level is what breaks
+# the sales-order stock check ("available 0.159" against a request for 159).
+_COUNTED_UNITS = {
+    "pc", "pcs", "piece", "pieces", "unit", "units", "item", "items",
+    "tin", "tins", "can", "cans", "carton", "cartons", "box", "boxes",
+    "bag", "bags", "sack", "sacks", "sachet", "sachets", "packet", "packets",
+    "pack", "packs", "bottle", "bottles", "jar", "jars", "crate", "crates",
+    "roll", "rolls", "bundle", "bundles", "dozen", "set", "sets", "pair",
+    "pairs", "tray", "trays", "pallet", "pallets", "keg", "basket",
+    "baskets", "sleeve", "slip", "slips", "pouch", "pouches", "barrel",
+}
+
+
+def _requires_whole_units(unit: Any) -> bool:
+    """True when the product's unit is counted, so the level must be whole.
+
+    Unknown units stay permissive: a business that measures in "tonne" or
+    "crate of 5kg" must not be blocked from recording a fraction. Only the
+    units that are unambiguously counted are restricted.
+    """
+    if not isinstance(unit, str):
+        return False
+    return unit.strip().lower() in _COUNTED_UNITS
+
+
+async def _apply_stock_delta(
+    db,
+    product_id: str,
+    warehouse_id: str,
+    delta: float,
+    *,
+    allow_negative: bool = False,
+) -> float:
+    """Add `delta` to a stock row and return the new level.
+
+    Every stock movement goes through this one helper, so:
+      * the stored value is always a *number* — never the text of a number,
+      * a legacy text row heals itself instead of being concatenated with,
+      * the same rounding and below-zero rule applies on every path.
+    """
+    step = float(delta)
+    stock = await db.inventory_stock.find_one(
+        {"product_id": product_id, "warehouse_id": warehouse_id}, {"_id": 0})
+    if stock:
+        current = _coerce_quantity(stock.get("quantity"))
+        if current is None:
+            current = 0.0
+        new_qty = current + step
+        if not allow_negative and new_qty < 0:
+            raise HTTPException(
+                status_code=400,
+                detail=(f"Stock movement would take the level below zero "
+                        f"(current {current}, movement {step})"),
+            )
+        await db.inventory_stock.update_one(
+            {"stock_id": stock["stock_id"]},
+            {"$set": {"quantity": float(new_qty),
+                      "last_updated": datetime.now(timezone.utc)}},
+        )
+        return float(new_qty)
+    if step < 0 and not allow_negative:
+        raise HTTPException(
+            status_code=400,
+            detail=f"No stock record to reduce (movement {step})",
+        )
+    await db.inventory_stock.insert_one({
+        "stock_id": f"stock_{uuid.uuid4().hex[:12]}",
+        "product_id": product_id,
+        "warehouse_id": warehouse_id,
+        "quantity": float(step),
+        "last_updated": datetime.now(timezone.utc),
+    })
+    return float(step)
+
 
 
 def sanitize_phone(input_str: str) -> str:
@@ -529,6 +631,12 @@ class StockTransactionCreate(BaseModel):
     quantity: float
     reference_id: Optional[str] = None
     notes: Optional[str] = None
+
+class InventoryReconcileRequest(BaseModel):
+    """Rebuild stock levels from the stock-movement ledger."""
+    apply: bool = False
+    product_id: Optional[str] = None
+    warehouse_id: Optional[str] = None
 
 # Supplier Model
 class Supplier(BaseModel):
@@ -2673,44 +2781,145 @@ async def get_inventory_by_warehouse(
 
 @api_router.post("/inventory/adjust")
 async def adjust_inventory(adjustment: StockTransactionCreate, user: User = Depends(get_current_user)):
-    """Adjust inventory (damage, return, conversion)"""
+    """Adjust inventory (damage, return, restock)"""
     await assert_permission(db, user.role, "inventory", "update")
     assert_same_warehouse(user, adjustment.warehouse_id, "adjust inventory in")
 
-    # Find or create stock record
-    stock = await db.inventory_stock.find_one({
-        "product_id": adjustment.product_id,
-        "warehouse_id": adjustment.warehouse_id
-    }, {"_id": 0})
-    
-    if stock:
-        new_qty = _num(stock.get("quantity")) + adjustment.quantity
-        if new_qty < 0:
-            raise HTTPException(
-                status_code=400,
-                detail=("Adjustment would take stock below zero "
-                        f"(current {stock['quantity']}, adjustment {adjustment.quantity})"),
-            )
-        await db.inventory_stock.update_one(
-            {"stock_id": stock["stock_id"]},
-            {"$set": {"quantity": new_qty, "last_updated": datetime.now(timezone.utc)}}
+    # The quantity must be a real number. The mobile client used to send
+    # whatever `parseFloat()` made of the text in the adjustment field, so a
+    # malformed entry ("0.159") was silently accepted as a genuine stock
+    # level - the "0." in front of the number the user actually typed.
+    qty = _coerce_quantity(adjustment.quantity)
+    if qty is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Adjustment quantity must be a number",
         )
-    else:
-        new_stock = InventoryStock(
-            product_id=adjustment.product_id,
-            warehouse_id=adjustment.warehouse_id,
-            quantity=adjustment.quantity
+    if qty == 0:
+        raise HTTPException(
+            status_code=422,
+            detail="Adjustment quantity cannot be zero",
         )
-        await db.inventory_stock.insert_one(new_stock.model_dump())
-    
+
+    product = await db.products.find_one(
+        {"product_id": adjustment.product_id}, {"_id": 0})
+    if not product:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Product {adjustment.product_id} not found",
+        )
+
+    # A counted unit (pcs, tins, cartons...) cannot hold a fraction. Allowing
+    # it is what produced stock levels like 0.159 and broke the sales-order
+    # stock check with "available 0.159".
+    unit = product.get("unit") or ""
+    if _requires_whole_units(unit) and not float(qty).is_integer():
+        raise HTTPException(
+            status_code=422,
+            detail=(f"{product['name']} is counted in {unit} - enter a whole number "
+                    f"of {unit} (you sent {qty})"),
+        )
+
+    # One write path for every stock movement: the stored level is always a
+    # number, a legacy text row heals itself, and the level can never go
+    # below zero.
+    new_qty = await _apply_stock_delta(
+        db, adjustment.product_id, adjustment.warehouse_id, qty)
+
     # Record transaction
     transaction = StockTransaction(
-        **adjustment.model_dump(),
+        **{**adjustment.model_dump(), "quantity": float(qty)},
         created_by=user.user_id
     )
     await db.stock_transactions.insert_one(transaction.model_dump())
-    
-    return {"message": "Inventory adjusted", "transaction_id": transaction.transaction_id}
+
+    return {
+        "message": "Inventory adjusted",
+        "transaction_id": transaction.transaction_id,
+        "quantity": new_qty,
+    }
+
+@api_router.post("/inventory/reconcile")
+async def reconcile_inventory(
+    body: Optional[InventoryReconcileRequest] = None,
+    user: User = Depends(get_current_user),
+):
+    """Rebuild stock levels from the stock-movement ledger.
+
+    A stock level is the sum of every movement recorded against a product in
+    a warehouse. A row that was written by a mangled adjustment - the "0."
+    prefix bug that turned 159 into 0.159 - no longer matches that sum, and
+    it is exactly what makes a sales order fail with "available 0.159".
+
+    Dry run by default: the response lists every row whose stored level
+    differs from its ledger total. Send {"apply": true} to rewrite the rows
+    that are demonstrably corrupt. A row is only rewritten when the ledger
+    proves what the level should be, so a seeded level without any movement
+    history is reported but never overwritten.
+
+    Read the reported difference before applying: goods that arrived through
+    a GRN before the ledger was fixed are not in the ledger, so the rebuilt
+    level of such a product can be lower than what the business really holds.
+    """
+    await assert_permission(db, user.role, "inventory", "update")
+    request = body or InventoryReconcileRequest()
+
+    match: Dict[str, Any] = {}
+    if request.product_id:
+        match["product_id"] = request.product_id
+    if request.warehouse_id:
+        assert_same_warehouse(user, request.warehouse_id, "reconcile inventory in")
+        match["warehouse_id"] = request.warehouse_id
+
+    rows = await db.inventory_stock.find(match, {"_id": 0}).to_list(50000)
+    if not rows:
+        return {"applied": False, "rebuilt": 0, "rows": []}
+
+    product_ids = {r.get("product_id") for r in rows if r.get("product_id")}
+    products = await db.products.find(
+        {"product_id": {"$in": list(product_ids)}}, {"_id": 0, "product_id": 1, "unit": 1}
+    ).to_list(5000) if product_ids else []
+    units = {p["product_id"]: p.get("unit") for p in products}
+
+    totals = await _ledger_totals(db, match)
+
+    report = []
+    rebuilt = 0
+    for row in rows:
+        key = (row.get("product_id"), row.get("warehouse_id"))
+        stored = _coerce_quantity(row.get("quantity"))
+        stored_value = stored if stored is not None else 0.0
+        ledger_total = totals.get(key)
+        defect = _stock_row_defect(row, units.get(row.get("product_id")))
+        entry = {
+            "product_id": row.get("product_id"),
+            "warehouse_id": row.get("warehouse_id"),
+            "stored": stored_value,
+            "ledger_total": ledger_total,
+            "difference": (ledger_total - stored_value) if ledger_total is not None else None,
+            "defect": defect,
+        }
+        if defect and ledger_total is not None and request.apply:
+            await db.inventory_stock.update_one(
+                {"stock_id": row["stock_id"]},
+                {"$set": {"quantity": float(ledger_total),
+                          "last_updated": datetime.now(timezone.utc)}},
+            )
+            entry["action"] = "rebuilt"
+            rebuilt += 1
+        elif defect:
+            entry["action"] = ("needs_manual_review"
+                               if ledger_total is None else "would_rebuild")
+        else:
+            entry["action"] = "ok"
+        report.append(entry)
+
+    return {
+        "applied": bool(request.apply),
+        "rebuilt": rebuilt,
+        "rows": report,
+    }
+
 
 @api_router.get("/inventory/transactions")
 async def get_stock_transactions(
@@ -2927,24 +3136,8 @@ async def update_purchase_order(
                     shortfall = _num(item.get("quantity"))
 
                     # Update inventory
-                    stock = await db.inventory_stock.find_one({
-                        "product_id": item["product_id"],
-                        "warehouse_id": po["warehouse_id"]
-                    }, {"_id": 0})
-                    
-                    if stock:
-                        new_qty = _num(stock.get("quantity")) + shortfall
-                        await db.inventory_stock.update_one(
-                            {"stock_id": stock["stock_id"]},
-                            {"$set": {"quantity": new_qty, "last_updated": datetime.now(timezone.utc)}}
-                        )
-                    else:
-                        new_stock = InventoryStock(
-                            product_id=item["product_id"],
-                            warehouse_id=po["warehouse_id"],
-                            quantity=shortfall
-                        )
-                        await db.inventory_stock.insert_one(new_stock.model_dump())
+                    await _apply_stock_delta(
+                        db, item["product_id"], po["warehouse_id"], shortfall)
                     
                     # Record transaction
                     transaction = StockTransaction(
@@ -4256,15 +4449,8 @@ async def produce_from_bom(
     # Deduct raw materials
     for comp in bom["components"]:
         required = comp["quantity_required"] * multiplier
-        stock = await db.inventory_stock.find_one({
-            "product_id": comp["raw_product_id"],
-            "warehouse_id": warehouse_id
-        }, {"_id": 0})
-        new_qty = _num(stock.get("quantity")) - required
-        await db.inventory_stock.update_one(
-            {"stock_id": stock["stock_id"]},
-            {"$set": {"quantity": new_qty, "last_updated": datetime.now(timezone.utc)}}
-        )
+        await _apply_stock_delta(
+            db, comp["raw_product_id"], warehouse_id, -required)
         # Record transaction
         await db.stock_transactions.insert_one(StockTransaction(
             product_id=comp["raw_product_id"],
@@ -4277,24 +4463,8 @@ async def produce_from_bom(
         ).model_dump())
     
     # Add finished goods
-    finished_stock = await db.inventory_stock.find_one({
-        "product_id": bom["finished_product_id"],
-        "warehouse_id": warehouse_id
-    }, {"_id": 0})
-    
-    if finished_stock:
-        new_qty = _num(finished_stock.get("quantity")) + quantity
-        await db.inventory_stock.update_one(
-            {"stock_id": finished_stock["stock_id"]},
-            {"$set": {"quantity": new_qty, "last_updated": datetime.now(timezone.utc)}}
-        )
-    else:
-        new_stock = InventoryStock(
-            product_id=bom["finished_product_id"],
-            warehouse_id=warehouse_id,
-            quantity=quantity
-        )
-        await db.inventory_stock.insert_one(new_stock.model_dump())
+    await _apply_stock_delta(
+        db, bom["finished_product_id"], warehouse_id, quantity)
     
     # Record finished goods transaction
     await db.stock_transactions.insert_one(StockTransaction(
@@ -5378,28 +5548,8 @@ async def sync_push(sync_data: SyncData, user: User = Depends(get_current_user))
                     "synced_from_offline": True,
                 })
                 
-                # Update inventory
-                stock = await db.inventory_stock.find_one({
-                    "product_id": product_id,
-                    "warehouse_id": warehouse_id
-                }, {"_id": 0})
-                
-                if stock:
-                    new_qty = _num(stock.get("quantity")) + quantity
-                    if new_qty < 0:
-                        raise ValueError("adjustment would take stock below zero")
-                    await db.inventory_stock.update_one(
-                        {"stock_id": stock["stock_id"]},
-                        {"$set": {"quantity": new_qty, "last_updated": datetime.now(timezone.utc)}}
-                    )
-                else:
-                    await db.inventory_stock.insert_one({
-                        "stock_id": f"stock_{uuid.uuid4().hex[:12]}",
-                        "product_id": product_id,
-                        "warehouse_id": warehouse_id,
-                        "quantity": quantity,
-                        "last_updated": datetime.now(timezone.utc),
-                    })
+                # Update inventory (one write path, always a number)
+                await _apply_stock_delta(db, product_id, warehouse_id, quantity)
                 synced += 1
             
             elif sync_data.entity_type == "sales_orders" and action == "create":
@@ -5840,22 +5990,24 @@ async def create_grn(data: GRNCreate, user: User = Depends(get_current_user)):
 
     # Update inventory for accepted items
     for item in items:
-        if item["accepted_quantity"] > 0:
-            # $setOnInsert guarantees the upserted row carries a stock_id —
-            # without it every later read of that row raises KeyError.
-            await db.inventory_stock.update_one(
-                {"product_id": item["product_id"], "warehouse_id": data.warehouse_id},
-                {
-                    "$inc": {"quantity": item["accepted_quantity"]},
-                    "$set": {"last_updated": datetime.now(timezone.utc)},
-                    "$setOnInsert": {
-                        "stock_id": f"stock_{uuid.uuid4().hex[:12]}",
-                        "product_id": item["product_id"],
-                        "warehouse_id": data.warehouse_id,
-                    },
-                },
-                upsert=True
-            )
+        accepted = _coerce_quantity(item.get("accepted_quantity")) or 0.0
+        if accepted <= 0:
+            continue
+        await _apply_stock_delta(
+            db, item["product_id"], data.warehouse_id, accepted)
+        # The GRN used to credit the stock without recording the movement, so
+        # the ledger (the record of every movement) could not be used to
+        # rebuild a level. Without this row a reconciliation would report a
+        # phantom shortage for every product that arrived through a GRN.
+        await db.stock_transactions.insert_one(StockTransaction(
+            product_id=item["product_id"],
+            warehouse_id=data.warehouse_id,
+            type=TransactionType.PURCHASE,
+            quantity=accepted,
+            reference_id=grn.grn_id,
+            notes=f"Goods received on {grn.grn_number}",
+            created_by=user.user_id
+        ).model_dump())
     
     await create_audit_log(user.user_id, "create", "grn", grn.grn_id, None, grn.model_dump())
     
@@ -6336,6 +6488,7 @@ async def create_agent_quotation(qt_data: AgentQuotationCreate,
         raise HTTPException(status_code=422, detail="Quotation must contain at least one item")
 
     wh = await db.warehouses.find_one({"warehouse_id": user.warehouse_id}, {"_id": 0})
+    warehouse_label = (wh or {}).get("name") or user.warehouse_id or "this warehouse"
 
     items = []
     total = 0.0
@@ -6352,7 +6505,8 @@ async def create_agent_quotation(qt_data: AgentQuotationCreate,
         if available < item.quantity:
             raise HTTPException(
                 status_code=400,
-                detail=f"Insufficient stock for {product['name']}: requested {item.quantity}, available {available}"
+                detail=(f"Insufficient stock for {product['name']} in "
+                        f"{warehouse_label}: requested {item.quantity}, available {available}")
             )
         aqi = AgentQuotationItem(
             product_id=item.product_id,
@@ -6576,6 +6730,9 @@ async def release_goods(so_id: str, user: User = Depends(get_current_user)):
     so = await db.sales_orders.find_one({"so_id": so_id}, {"_id": 0})
     if not so:
         raise HTTPException(status_code=404, detail="Sales Order not found")
+    wh_doc = await db.warehouses.find_one(
+        {"warehouse_id": so.get("warehouse_id")}, {"_id": 0, "name": 1})
+    warehouse_name = (wh_doc or {}).get("name") or so.get("warehouse_id") or "this warehouse"
     if so.get("status") != OrderStatus.APPROVED.value:
         raise HTTPException(status_code=400,
                             detail=f"Only approved orders can have goods released (current status: {so.get('status')})")
@@ -6591,19 +6748,18 @@ async def release_goods(so_id: str, user: User = Depends(get_current_user)):
         if not stock:
             raise HTTPException(
                 status_code=400,
-                detail=f"No stock record for product {item['product_id']} in this warehouse",
+                detail=(f"No stock record for {item.get('product_name') or item['product_id']} "
+                        f"in {warehouse_name}"),
             )
-        if _num(stock.get("quantity")) < _num(item.get("quantity")):
+        available = _num(stock.get("quantity"))
+        if available < _num(item.get("quantity")):
             raise HTTPException(
                 status_code=400,
-                detail=(f"Insufficient stock for product {item['product_id']}: "
-                        f"need {item['quantity']}, have {_num(stock.get('quantity'))}"),
+                detail=(f"Insufficient stock for {item.get('product_name') or item['product_id']} "
+                        f"in {warehouse_name}: need {item['quantity']}, have {available}"),
             )
-        new_qty = _num(stock.get("quantity")) - _num(item.get("quantity"))
-        await db.inventory_stock.update_one(
-            {"stock_id": stock["stock_id"]},
-            {"$set": {"quantity": new_qty, "last_updated": datetime.now(timezone.utc)}}
-        )
+        await _apply_stock_delta(
+            db, item["product_id"], so["warehouse_id"], -_num(item.get("quantity")))
         txn = StockTransaction(
             product_id=item["product_id"],
             warehouse_id=so["warehouse_id"],
@@ -6872,6 +7028,7 @@ async def initiate_warehouse_transfer(
     to_wh = await db.warehouses.find_one({"warehouse_id": transfer_data.to_warehouse_id}, {"_id": 0})
     if not to_wh:
         raise HTTPException(status_code=404, detail="Destination warehouse not found")
+    from_wh_name = (from_wh or {}).get("name") or from_wh_id
 
     # Validate stock availability and build items
     items = []
@@ -6887,7 +7044,8 @@ async def initiate_warehouse_transfer(
         if available < item.quantity:
             raise HTTPException(
                 status_code=400,
-                detail=f"Insufficient stock of {product['name']}: need {item.quantity}, have {available}"
+                detail=(f"Insufficient stock of {product['name']} in "
+                        f"{from_wh_name}: need {item.quantity}, have {available}")
             )
         ti = WarehouseTransferItem(
             product_id=item.product_id,
@@ -6965,26 +7123,9 @@ async def confirm_warehouse_transfer(transfer_id: str, user: User = Depends(get_
                 detail=(f"Insufficient stock to complete the transfer for product {pid}: "
                         f"need {qty}, have {src_qty}"),
             )
-        await db.inventory_stock.update_one(
-            {"product_id": pid, "warehouse_id": from_wh},
-            {"$inc": {"quantity": -qty},
-             "$set": {"last_updated": datetime.now(timezone.utc)}},
-            upsert=False
-        )
+        await _apply_stock_delta(db, pid, from_wh, -qty)
         # Increment at destination
-        await db.inventory_stock.update_one(
-            {"product_id": pid, "warehouse_id": to_wh},
-            {
-                "$inc": {"quantity": qty},
-                "$set": {"last_updated": datetime.now(timezone.utc)},
-                "$setOnInsert": {
-                    "stock_id": f"stock_{uuid.uuid4().hex[:12]}",
-                    "product_id": pid,
-                    "warehouse_id": to_wh,
-                },
-            },
-            upsert=True
-        )
+        await _apply_stock_delta(db, pid, to_wh, qty)
         # Transaction records
         for txn_wh, txn_qty, txn_type in [
             (from_wh, -qty, "transfer_out"),
@@ -7604,22 +7745,77 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 # DATABASE STARTUP / SHUTDOWN
 # ========================
 
+async def _ledger_totals(db, match: Optional[Dict[str, Any]] = None) -> Dict[tuple, float]:
+    """Total the stock-movement ledger per (product_id, warehouse_id).
+
+    The ledger is the record of every movement in and out of a warehouse, so
+    the sum of a product's movements is its true stock level. Rows written by
+    a mangled adjustment (the "0." prefix bug) do not match that sum, which
+    is how a corrupted row is recognised and rebuilt.
+    """
+    rows = await db.stock_transactions.find(
+        dict(match or {}),
+        {"_id": 0, "product_id": 1, "warehouse_id": 1, "quantity": 1},
+    ).to_list(100000)
+    totals: Dict[tuple, float] = {}
+    for row in rows:
+        qty = _coerce_quantity(row.get("quantity"))
+        if qty is None:
+            continue
+        key = (row.get("product_id"), row.get("warehouse_id"))
+        totals[key] = totals.get(key, 0.0) + qty
+    return totals
+
+
+def _stock_row_defect(row: Dict[str, Any], unit: Any) -> Optional[str]:
+    """Describe why a stock row is not trustworthy, or None when it is fine."""
+    raw = row.get("quantity")
+    if isinstance(raw, str):
+        return "quantity was stored as text"
+    stored = _coerce_quantity(raw)
+    if stored is None:
+        return "quantity is not a number"
+    if stored < 0:
+        return "quantity is negative"
+    if _requires_whole_units(unit) and not float(stored).is_integer():
+        return f"fractional quantity for a counted unit ({unit})"
+    return None
+
+
 async def _repair_string_quantities(db) -> int:
-    """One-time data repair: coerce string quantities to numbers.
+    """One-time data repair: rebuild stock levels that are not numbers.
 
     Pre-audit code paths could write a stock quantity as a string (the
     expression `stock["quantity"] + delta` concatenates when the stored
-    value is a string). Such rows make the app render "0500" instead of
-    "500" because the mobile client adds the value to a numeric
-    accumulator. This rewrites them so legacy data heals on deploy.
+    value is a string), and a mangled adjustment could write a fraction
+    ("0.159") for a product counted in whole units.
+
+    Coercing the type alone is not enough: `float("0.159")` is still 0.159, so
+    the row keeps poisoning every stock check. Where the ledger holds the
+    history for that product and warehouse the level is rebuilt from it - the
+    ledger is the sum of every movement, so it is the true level. Rows with
+    no ledger history keep a plain numeric coercion, which is the best that
+    can be done without inventing stock.
     """
     repaired = 0
     try:
-        cursor = db.inventory_stock.find({"quantity": {"$type": "string"}})
-        async for doc in cursor:
+        rows = await db.inventory_stock.find(
+            {"quantity": {"$type": "string"}},
+            {"_id": 1, "product_id": 1, "warehouse_id": 1, "quantity": 1},
+        ).to_list(100000)
+        if not rows:
+            return 0
+        totals = await _ledger_totals(db)
+        for row in rows:
+            key = (row.get("product_id"), row.get("warehouse_id"))
+            expected = totals.get(key)
+            if expected is None:
+                new_qty = _num(row.get("quantity"))
+            else:
+                new_qty = float(expected)
             await db.inventory_stock.update_one(
-                {"_id": doc["_id"]},
-                {"$set": {"quantity": _num(doc.get("quantity"))}},
+                {"_id": row["_id"]},
+                {"$set": {"quantity": new_qty}},
             )
             repaired += 1
         if repaired:
