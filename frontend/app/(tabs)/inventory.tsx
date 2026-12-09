@@ -29,6 +29,12 @@ import { useRouter } from 'expo-router';
 import { Product, ProductCategory } from '../../src/types';
 import { BarcodeScanner } from '../../src/components/BarcodeScanner';
 import clientConfig, { isFeatureEnabled, formatCurrency as formatNaira } from '../../src/config/clientConfig';
+import {
+  formatQuantity,
+  isCountedUnit,
+  parseQuantity,
+  sanitizeQuantityText,
+} from '../../src/utils/quantity';
 import api from '../../src/utils/api';
 
 export default function InventoryScreen() {
@@ -94,6 +100,29 @@ export default function InventoryScreen() {
     notes: '',
   });
 
+  // The adjustment form must start empty every time it is opened. It used to
+  // keep whatever the previous adjustment left behind: a stray "0." in the
+  // quantity field turned the next number into "0.159" (parseFloat reads
+  // that as 0.159), and the previous warehouse stayed selected, so the stock
+  // landed in the wrong branch and the sales order could not find it.
+  const EMPTY_ADJUST = {
+    warehouse_id: '',
+    quantity: '',
+    type: 'adjustment' as 'adjustment' | 'return',
+    notes: '',
+  };
+
+  const openAdjustModal = (product: Product) => {
+    setAdjustData({ ...EMPTY_ADJUST });
+    setSelectedProduct(product);
+    setShowAdjustModal(true);
+  };
+
+  const closeAdjustModal = () => {
+    setShowAdjustModal(false);
+    setAdjustData({ ...EMPTY_ADJUST });
+  };
+
   useEffect(() => {
     loadData();
     // Load aggregated stock on mount so Products tab shows correct quantities immediately
@@ -150,8 +179,9 @@ export default function InventoryScreen() {
         reorder_level: parseInt(formData.reorder_level) || 10,
       });
 
-      // Seed initial stock if warehouse + quantity were provided
-      const initQty = parseFloat(formData.initial_quantity);
+      // Seed initial stock if warehouse + quantity were provided. The stored
+      // number is the number in the field - never a re-interpretation of it.
+      const initQty = parseQuantity(formData.initial_quantity) ?? 0;
       if (formData.initial_warehouse_id && initQty > 0) {
         try {
           await adjustInventory({
@@ -240,18 +270,56 @@ export default function InventoryScreen() {
       return;
     }
 
+    const warehouseId = adjustData.warehouse_id;
+    const counted = isCountedUnit(selectedProduct.unit);
+    // The number that goes to the server is the number in the field - never a
+    // re-interpretation of it. A counted unit cannot hold a fraction.
+    const qty = parseQuantity(adjustData.quantity, { allowDecimal: !counted });
+    if (qty === null) {
+      Alert.alert(
+        'Error',
+        counted
+          ? `${selectedProduct.name} is counted in ${selectedProduct.unit} - enter a whole number, for example 159.`
+          : 'Enter a valid quantity, for example 159.'
+      );
+      return;
+    }
+    if (qty === 0) {
+      Alert.alert('Error', 'Quantity cannot be zero');
+      return;
+    }
+
     try {
       await adjustInventory({
         product_id: selectedProduct.product_id,
-        warehouse_id: adjustData.warehouse_id,
+        warehouse_id: warehouseId,
         type: adjustData.type,
-        quantity: parseFloat(adjustData.quantity),
+        quantity: qty,
         notes: adjustData.notes,
       });
 
-      setShowAdjustModal(false);
-      setAdjustData({ warehouse_id: '', quantity: '', type: 'adjustment', notes: '' });
-      Alert.alert('Success', 'Stock adjusted successfully');
+      closeAdjustModal();
+      await loadInventoryByWarehouse();
+
+      // Show the level that was actually stored, so a wrong number is visible
+      // straight away instead of only in a list further down.
+      let level: number | null = null;
+      try {
+        const res = await api.get('/inventory', {
+          params: { product_id: selectedProduct.product_id, warehouse_id: warehouseId },
+        });
+        const row = (res.data || [])[0];
+        level = row ? Number(row.quantity) : null;
+      } catch {
+        level = null;
+      }
+      const unit = selectedProduct.unit ? ` ${selectedProduct.unit}` : '';
+      Alert.alert(
+        'Stock updated',
+        level === null
+          ? `${selectedProduct.name}\nStock adjusted successfully.`
+          : `${selectedProduct.name}\nNew stock level: ${formatQuantity(level)}${unit}`
+      );
     } catch (error: any) {
       Alert.alert('Error', error.response?.data?.detail || 'Failed to adjust stock');
     }
@@ -301,13 +369,16 @@ export default function InventoryScreen() {
       [
         { text: 'View Details', onPress: () => openProductDetail(product) },
         ...(canAdjustStock ? [{ text: 'Adjust Stock', onPress: () => {
-          setSelectedProduct(product);
-          setShowAdjustModal(true);
+          openAdjustModal(product);
         }}] : []),
         { text: 'Close', style: 'cancel' as const },
       ]
     );
   };
+
+  // A counted unit (pcs, tins, cartons...) cannot hold a fraction, so the
+  // field refuses a decimal separator altogether for those products.
+  const countedUnit = selectedProduct ? isCountedUnit(selectedProduct.unit) : false;
 
   const getProductStock = (productId: string): number => {
     // Prefer the aggregated by-warehouse data (already summed on the backend)
@@ -505,7 +576,7 @@ export default function InventoryScreen() {
                           { color: isLowStock ? Colors.danger : Colors.text },
                         ]}
                       >
-                        {stock.toLocaleString()}{product.unit && isNaN(Number(product.unit)) ? ` ${product.unit}` : ''}
+                        {formatQuantity(stock)}{product.unit && isNaN(Number(product.unit)) ? ` ${product.unit}` : ''}
                       </Text>
                     </View>
                   </View>
@@ -675,7 +746,12 @@ export default function InventoryScreen() {
               <Input
                 label="Opening Quantity"
                 value={formData.initial_quantity}
-                onChangeText={(text) => setFormData({ ...formData, initial_quantity: text })}
+                onChangeText={(text) =>
+                  setFormData({
+                    ...formData,
+                    initial_quantity: sanitizeQuantityText(text),
+                  })
+                }
                 placeholder="0"
                 keyboardType="numeric"
               />
@@ -801,9 +877,10 @@ export default function InventoryScreen() {
                   variant="outline"
                   onPress={() => {
                     setShowDetailModal(false);
-                    setShowAdjustModal(true);
+                    if (selectedProduct) openAdjustModal(selectedProduct);
                   }}
                   style={{ marginTop: 12 }}
+                  testID="open-adjust"
                 />
               )}
               {canManageProducts && (
@@ -825,7 +902,7 @@ export default function InventoryScreen() {
           <View style={[styles.modalContent, { paddingBottom: Math.max(insets.bottom, 20) }]}>
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>Adjust Stock</Text>
-              <TouchableOpacity onPress={() => setShowAdjustModal(false)}>
+              <TouchableOpacity onPress={closeAdjustModal} testID="adjust-close">
                 <Ionicons name="close" size={24} color={Colors.text} />
               </TouchableOpacity>
             </View>
@@ -846,6 +923,7 @@ export default function InventoryScreen() {
                       adjustData.warehouse_id === wh.warehouse_id && styles.warehouseOptionActive,
                     ]}
                     onPress={() => setAdjustData({ ...adjustData, warehouse_id: wh.warehouse_id })}
+                    testID={`adjust-warehouse-${wh.warehouse_id}`}
                   >
                     <Ionicons
                       name="home-outline"
@@ -890,11 +968,21 @@ export default function InventoryScreen() {
                 ))}
               </View>
               <Input
-                label="Quantity * (use negative for decrease)"
+                label={
+                  countedUnit
+                    ? `Quantity * (whole ${countedUnit} only - use a minus to decrease)`
+                    : 'Quantity * (use negative for decrease)'
+                }
                 value={adjustData.quantity}
-                onChangeText={(text) => setAdjustData({ ...adjustData, quantity: text })}
-                placeholder="Enter quantity"
-                keyboardType="numeric"
+                onChangeText={(text) =>
+                  setAdjustData({
+                    ...adjustData,
+                    quantity: sanitizeQuantityText(text, { allowDecimal: !countedUnit }),
+                  })
+                }
+                placeholder="159"
+                keyboardType={countedUnit ? 'number-pad' : 'numeric'}
+                testID="adjust-quantity"
               />
               <Input
                 label="Notes"
@@ -904,7 +992,12 @@ export default function InventoryScreen() {
                 multiline
                 numberOfLines={3}
               />
-              <Button title="Adjust Stock" onPress={handleAdjustStock} style={{ marginTop: 16 }} />
+              <Button
+                title="Adjust Stock"
+                onPress={handleAdjustStock}
+                style={{ marginTop: 16 }}
+                testID="adjust-submit"
+              />
             </ScrollView>
           </View>
         </View>
@@ -1006,7 +1099,7 @@ function StockByWarehouseView({
               </View>
               <View style={styles.stockQuantity}>
                 <Text style={[styles.stockQuantityValue, { color: qtyColor }]}>
-                  {p.total_quantity}
+                  {formatQuantity(p.total_quantity)}
                 </Text>
                 <Text style={styles.stockQuantityLabel}>total units</Text>
                 <Ionicons
@@ -1050,7 +1143,7 @@ function StockByWarehouseView({
                             { color: w.quantity === 0 ? Colors.textMuted : Colors.text },
                           ]}
                         >
-                          {w.quantity} {p.unit}
+                          {formatQuantity(w.quantity)} {p.unit}
                         </Text>
                         <Text style={styles.warehouseValue}>
                           {formatNaira(w.value || 0)}
